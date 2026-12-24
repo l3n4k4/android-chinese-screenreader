@@ -14,8 +14,12 @@ data class DictEntry(
     val language: String? = null,
 )
 
-internal fun bilingualEntries(english: List<DictEntry>, german: List<DictEntry>) =
-    english.map { it.copy(language = "EN") } + german.map { it.copy(language = "DE") }
+internal fun bilingualEntries(
+    primary: List<DictEntry>,
+    secondary: List<DictEntry>,
+    primaryLabel: String = "EN",
+    secondaryLabel: String = "DE",
+) = primary.map { it.copy(language = primaryLabel) } + secondary.map { it.copy(language = secondaryLabel) }
 
 data class WordMatch(
     val word: String,
@@ -34,6 +38,9 @@ class Dictionary private constructor(
     private val db: SQLiteDatabase,
     private val secondary: Dictionary? = null,
     private val bilingual: Boolean = false,
+    private val primaryLabel: String = "EN",
+    private val secondaryLabel: String = "DE",
+    private val isGermanDb: Boolean = false,
 ) {
     val entryCount: Long by lazy {
         db.compileStatement("SELECT COUNT(*) FROM entries").simpleQueryForLong() +
@@ -50,7 +57,7 @@ class Dictionary private constructor(
                 out.add(DictEntry(c.getString(0), c.getString(1), c.getString(2), c.getString(3).split('/')))
             }
         }
-        if (bilingual) return bilingualEntries(out, secondary!!.lookup(word))
+        if (bilingual) return bilingualEntries(out, secondary!!.lookup(word), primaryLabel, secondaryLabel)
         if (out.isEmpty()) secondary?.let { return it.lookup(word) }
         return out
     }
@@ -113,7 +120,11 @@ class Dictionary private constructor(
 
     internal fun searchInput(text: String, traditional: Boolean): SearchResult {
         val matches = search(text, traditional)
-        val german = if (bilingual) secondary else if (secondary != null) this else null
+        val german = when {
+            isGermanDb -> this
+            secondary?.isGermanDb == true -> secondary
+            else -> null
+        }
         val translations = if (german != null && text.length >= 2 && text.all { it.isLetter() && it.code < 256 })
             german.searchGerman(germanKey(text), traditional) else emptyList()
         val direct = if (translations.isEmpty()) matches else {
@@ -142,6 +153,8 @@ class Dictionary private constructor(
     private class Source(val asset: String, val dbName: String, val gzBytes: Long)
 
     companion object {
+        const val LANG_VI = "vi"
+        const val LANG_VI_EN = "vi_en"
         const val LANG_EN = "en"
         const val LANG_DE = "de"
         const val LANG_BOTH = "both"
@@ -168,6 +181,7 @@ class Dictionary private constructor(
 
         private val SOURCES = mapOf(
             // v2 includes the normalized pinyin search index.
+            LANG_VI to Source("cvdict.dat", "cvdict-v1.db", 3_880_000L),
             LANG_EN to Source("cedict.dat", "cedict-v2.db", 3_970_000L),
             LANG_DE to Source("handedict.dat", "handedict-v3.db", 6_141_000L),
         )
@@ -187,35 +201,64 @@ class Dictionary private constructor(
 
         fun hasChinese(s: CharSequence): Boolean = s.any { isChinese(it) }
 
-        fun isReady(context: Context, lang: String): Boolean =
-            if (lang == LANG_BOTH) isReady(context, LANG_EN) && isReady(context, LANG_DE)
-            else context.getDatabasePath(SOURCES.getValue(lang).dbName).exists()
+        fun isReady(context: Context, lang: String): Boolean = when (lang) {
+            LANG_BOTH -> isReady(context, LANG_EN) && isReady(context, LANG_DE)
+            LANG_VI_EN -> isReady(context, LANG_VI) && isReady(context, LANG_EN)
+            LANG_VI -> isReady(context, LANG_EN) &&
+                context.getDatabasePath(SOURCES.getValue(LANG_VI).dbName).exists()
+            else -> context.getDatabasePath(SOURCES.getValue(lang).dbName).exists()
+        }
 
         /** The dictionary for [lang] if it is already open, without building. */
         @Synchronized
         fun loaded(lang: String): Dictionary? {
             val en = instances[LANG_EN] ?: return null
-            if (lang == LANG_EN) return en
-            val de = instances[LANG_DE] ?: return null
-            return if (lang == LANG_BOTH) Dictionary(en.db, de, bilingual = true)
-            else Dictionary(de.db, en)
+            return when (lang) {
+                LANG_EN -> en
+                LANG_VI -> {
+                    val vi = instances[LANG_VI] ?: return null
+                    Dictionary(vi.db, en)
+                }
+                LANG_VI_EN -> {
+                    val vi = instances[LANG_VI] ?: return null
+                    Dictionary(vi.db, en, bilingual = true, primaryLabel = "VI", secondaryLabel = "EN")
+                }
+                LANG_BOTH -> {
+                    val de = instances[LANG_DE] ?: return null
+                    Dictionary(en.db, de, bilingual = true, primaryLabel = "EN", secondaryLabel = "DE")
+                }
+                else -> {
+                    val de = instances[LANG_DE] ?: return null
+                    Dictionary(de.db, en, isGermanDb = true)
+                }
+            }
         }
 
         /** Closes and drops every open dictionary except [keep], releasing
-         *  its connection and page cache — only the enabled language stays. */
+         *  its connection and page cache — only the enabled languages stay. */
         @Synchronized
-        fun releaseOthers(keep: String) {
-            instances.keys.filter { it != keep }.forEach { lang ->
+        fun releaseOthers(vararg keep: String) {
+            val keepSet = keep.toSet()
+            instances.keys.filter { it !in keepSet }.forEach { lang ->
                 instances.remove(lang)?.db?.close()
             }
         }
 
-        /** Compose views over the two cached databases without changing either source. */
+        /** Compose views over the cached databases without changing any source. */
         @Synchronized
         fun activate(context: Context, lang: String, onProgress: ((Int) -> Unit)? = null): Dictionary {
             get(context, LANG_EN, onProgress)
-            if (lang == LANG_EN) releaseOthers(LANG_EN)
-            else get(context, LANG_DE, onProgress)
+            when (lang) {
+                LANG_EN -> releaseOthers(LANG_EN)
+                LANG_VI, LANG_VI_EN -> {
+                    releaseOthers(LANG_EN, LANG_VI)
+                    get(context, LANG_VI, onProgress)
+                }
+                else -> {
+                    releaseOthers(LANG_EN, LANG_DE)
+                    get(context, LANG_DE, onProgress)
+                }
+            }
             return loaded(lang)!!
         }
 
@@ -248,7 +291,7 @@ class Dictionary private constructor(
                 }
             }
             val db = SQLiteDatabase.openDatabase(dbFile.path, null, SQLiteDatabase.OPEN_READONLY)
-            return Dictionary(db).also { instances[lang] = it }
+            return Dictionary(db, isGermanDb = (lang == LANG_DE)).also { instances[lang] = it }
         }
 
         private fun build(context: Context, db: SQLiteDatabase, source: Source, onProgress: ((Int) -> Unit)?) {

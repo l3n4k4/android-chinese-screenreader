@@ -57,7 +57,10 @@ class DictionaryActivity : Activity() {
 
     private val glyphTypeface by lazy { resources.getFont(R.font.iansui_regular) }
     private val history by lazy { LookupHistory(this) }
+    private val hanViet by lazy { HanViet.get(this) }
+    private val speaker by lazy { Speaker(this) }
     private val executor = Executors.newSingleThreadExecutor()
+    private val translateExecutor = Executors.newSingleThreadExecutor()
     private val handler = Handler(Looper.getMainLooper())
     private val pages = mutableListOf<EntryPage>()
     private var searchVersion = 0
@@ -68,7 +71,7 @@ class DictionaryActivity : Activity() {
     private lateinit var query: EditText
     private lateinit var results: LinearLayout
     private lateinit var resultsScroll: ScrollView
-    private var preferences: Triple<String, Boolean, Boolean>? = null
+    private var preferences: List<Any>? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -177,11 +180,18 @@ class DictionaryActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        val current = Triple(Prefs.defLang(this), Prefs.traditional(this), Prefs.zhuyin(this))
+        val current = listOf(
+            Prefs.defLang(this),
+            Prefs.traditional(this),
+            Prefs.zhuyin(this),
+            Prefs.showHanViet(this),
+        )
         if (current != preferences) {
             preferences = current
-            query.hint = if (current.first == Dictionary.LANG_EN) "Search Chinese or pinyin"
-                else "Chinese, pinyin or German"
+            query.hint = when (Prefs.defLang(this)) {
+                Dictionary.LANG_DE, Dictionary.LANG_BOTH -> "Chinese, pinyin or German"
+                else -> "Search Chinese, pinyin or sentence"
+            }
             scheduleSearch(0)
             if (pages.isNotEmpty()) showEntry()
         }
@@ -219,6 +229,9 @@ class DictionaryActivity : Activity() {
                             results.addView(panel)
                             showTaigi(panel, text)
                         })
+                    }
+                    if (result.isSentence && result.words.isNotEmpty()) {
+                        addSentenceTranslationCard(text, result.words, version)
                     }
                     if (result.words.isNotEmpty()) {
                         results.addView(sectionTitle(if (result.isSentence) "WORDS IN SENTENCE" else "RESULTS"))
@@ -370,7 +383,6 @@ class DictionaryActivity : Activity() {
             addView(eyebrow("DICTIONARY"))
         })
         val headword = label(page.word, 46f, true).apply {
-            setPadding(dp(22), 0, dp(22), 0)
             maxLines = 2
             setOnClickListener {
                 val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
@@ -380,14 +392,30 @@ class DictionaryActivity : Activity() {
                 }
             }
         }
-        screen.addView(headword)
+        screen.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(22), 0, dp(16), 0)
+            addView(headword, weightWidth())
+            addView(control("🔊", 22f) {
+                speaker.speak(page.word, traditional = Prefs.traditional(this@DictionaryActivity)) { err ->
+                    runOnUiThread { notice(err) }
+                }
+            }.apply { contentDescription = "Speak pronunciation" })
+        })
         val pronunciation = label("", 17f).apply {
             setTextColor(colors.accent)
-            setPadding(dp(22), 0, dp(22), dp(12))
+            setPadding(dp(22), 0, dp(22), dp(6))
             visibility = View.GONE
             maxLines = 2
         }
         screen.addView(pronunciation)
+        val hanvietView = label("", 15f, true).apply {
+            setTextColor(if (dark) 0xFFFFCA62.toInt() else 0xFF9C5A00.toInt())
+            setPadding(dp(22), 0, dp(22), dp(12))
+            visibility = View.GONE
+            maxLines = 2
+        }
+        screen.addView(hanvietView)
         val tabs = LinearLayout(this).apply { setPadding(dp(16), 0, dp(16), 0) }
         lateinit var selectTab: (Int, Boolean) -> Unit
         val body = SwipeTabs(this) { selectTab(it, true) }
@@ -492,6 +520,17 @@ class DictionaryActivity : Activity() {
                 if (readings.isNotEmpty()) {
                     pronunciation.text = readings.joinToString("  /  ")
                     pronunciation.visibility = View.VISIBLE
+                }
+                if (Prefs.showHanViet(this)) {
+                    val hvList = entries.mapNotNull {
+                        hanViet.reading(it.simp, it.pinyin, tradWord = it.trad)
+                    }.distinct().ifEmpty {
+                        listOfNotNull(hanViet.reading(page.word, null))
+                    }
+                    if (hvList.isNotEmpty()) {
+                        hanvietView.text = getString(R.string.hanviet_prefix, hvList.joinToString(" / "))
+                        hanvietView.visibility = View.VISIBLE
+                    }
                 }
                 if (entries.isEmpty()) definitions.addView(message("No dictionary entry"))
                 else definitions.addView(sectionTitle("DEFINITIONS"))
@@ -928,10 +967,75 @@ class DictionaryActivity : Activity() {
             }
         }
 
+    private fun addSentenceTranslationCard(text: String, words: List<SentenceWord>, version: Int) {
+        val card = column().apply {
+            background = shape(colors.tint, 14, colors.rule)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+        }
+        val header = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(eyebrow("SENTENCE TRANSLATION"), weightWidth())
+            addView(control("🔊", 18f) {
+                speaker.speak(text, traditional = Prefs.traditional(this@DictionaryActivity)) { err ->
+                    runOnUiThread { notice(err) }
+                }
+            }.apply { contentDescription = "Speak sentence" })
+        }
+        card.addView(header)
+
+        val fullPinyin = words.mapNotNull { sw ->
+            preferredReadings(sw.entries).firstOrNull()?.let { reading(it) }
+        }.joinToString(" ")
+        if (fullPinyin.isNotBlank()) {
+            card.addView(label(fullPinyin, 15f, true).apply {
+                setTextColor(colors.accent)
+                setPadding(0, dp(2), 0, dp(4))
+            })
+        }
+        if (Prefs.showHanViet(this)) {
+            hanViet.readingForWords(words)?.let { hv ->
+                card.addView(label(getString(R.string.hanviet_prefix, hv), 14f, true).apply {
+                    setTextColor(if (dark) 0xFFFFCA62.toInt() else 0xFF9C5A00.toInt())
+                    setPadding(0, 0, 0, dp(6))
+                })
+            }
+        }
+        val targetLang = OnlineTranslator.targetLangFor(Prefs.defLang(this))
+        val cached = OnlineTranslator.cached(text, targetLang)
+        val tvTrans = label(cached ?: getString(R.string.translating_phrase), 16f, true).apply {
+            setTextColor(if (cached != null) colors.ink else colors.muted)
+        }
+        card.addView(tvTrans)
+        results.addView(card, LinearLayout.LayoutParams(-1, -2).apply {
+            bottomMargin = dp(12)
+        })
+        if (cached != null) return
+        translateExecutor.execute {
+            val res = OnlineTranslator.translate(text, targetLang)
+            runOnUiThread {
+                if (isDestroyed || version != searchVersion) return@runOnUiThread
+                res.fold(
+                    onSuccess = {
+                        tvTrans.text = it
+                        tvTrans.setTextColor(colors.ink)
+                    },
+                    onFailure = {
+                        tvTrans.text = getString(R.string.translate_failed)
+                        tvTrans.setTextColor(colors.muted)
+                    }
+                )
+            }
+        }
+    }
+
     private fun definition(entry: DictEntry) = column().apply {
         background = shape(colors.surface, 14, colors.rule)
         setPadding(dp(14), dp(11), dp(14), dp(10))
-        addView(label(listOfNotNull(entry.language, reading(entry)).joinToString("  "), 15f, true).apply {
+        val hv = if (Prefs.showHanViet(this@DictionaryActivity)) {
+            hanViet.reading(entry.simp, entry.pinyin, tradWord = entry.trad)
+                ?.let { getString(R.string.hanviet_prefix, it) }
+        } else null
+        addView(label(listOfNotNull(entry.language, reading(entry), hv).joinToString("   "), 15f, true).apply {
             setTextColor(colors.accent)
             setPadding(0, 0, 0, dp(7))
         })
@@ -962,6 +1066,8 @@ class DictionaryActivity : Activity() {
 
     override fun onDestroy() {
         pendingSearch?.let(handler::removeCallbacks)
+        speaker.shutdown()
+        translateExecutor.shutdownNow()
         executor.shutdownNow()
         super.onDestroy()
     }

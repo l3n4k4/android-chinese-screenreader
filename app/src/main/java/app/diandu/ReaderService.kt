@@ -47,7 +47,10 @@ class ReaderService : AccessibilityService() {
     }
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val translateExecutor = Executors.newSingleThreadExecutor()
     private lateinit var wm: WindowManager
+    private lateinit var speaker: Speaker
+    @Volatile private var hanViet: HanViet? = null
 
     private var floatingButton: View? = null
     private var buttonParams: WindowManager.LayoutParams? = null
@@ -58,6 +61,7 @@ class ReaderService : AccessibilityService() {
     private var panelAtTop = false
     private var tvWord: TextView? = null
     private var tvDefs: TextView? = null
+    private var btnSentence: TextView? = null
 
     private var messageView: View? = null
     private val hideMessageRunnable = Runnable { hideMessage() }
@@ -66,6 +70,8 @@ class ReaderService : AccessibilityService() {
     private var scannedPackage: String? = null
     private var selection: CharRef? = null
     private var currentMatch: WordMatch? = null
+    private var sentenceMode = false
+    private var translateToken = 0
 
     // Must stay a field: SharedPreferences only holds listeners weakly.
     private val prefListener =
@@ -76,7 +82,12 @@ class ReaderService : AccessibilityService() {
     override fun onServiceConnected() {
         Log.i(TAG, "service connected")
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
-        executor.execute { loadDict(Prefs.defLang(this)) }
+        speaker = Speaker(this)
+        executor.execute {
+            loadDict(Prefs.defLang(this))
+            runCatching { hanViet = HanViet.get(this) }
+                .onFailure { Log.e(TAG, "hanviet load failed", it) }
+        }
         showFloatingButton()
         Prefs.registerListener(this, prefListener)
         DictionaryActivity.onVisibilityChanged = ::applyOverlayEnabled
@@ -166,6 +177,8 @@ class ReaderService : AccessibilityService() {
         removeOverlay()
         floatingButton?.let { runCatching { wm.removeView(it) } }
         floatingButton = null
+        if (::speaker.isInitialized) speaker.shutdown()
+        translateExecutor.shutdownNow()
         executor.shutdown()
         super.onDestroy()
     }
@@ -294,10 +307,14 @@ class ReaderService : AccessibilityService() {
     private fun exitReadingMode() {
         handler.removeCallbacks(autoRescanRunnable)
         handler.removeCallbacks(appSwitchCheck)
+        translateToken++
+        if (::speaker.isInitialized) speaker.stop()
         removeOverlay()
         snapshot = null
         scannedPackage = null
         selection = null
+        currentMatch = null
+        sentenceMode = false
         setButtonReading(false)
         setButtonVisible(bubbleAllowed())
     }
@@ -343,6 +360,7 @@ class ReaderService : AccessibilityService() {
         panelAtTop = false
         tvWord = null
         tvDefs = null
+        btnSentence = null
     }
 
     // ------------------------------------------------------------ overlay UI
@@ -379,14 +397,62 @@ class ReaderService : AccessibilityService() {
             elevation = dp(8).toFloat()
         }
 
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         val word = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 30f
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 4
+            ellipsize = android.text.TextUtils.TruncateAt.END
             // The headword doubles as the copy button.
             setOnClickListener { copySelection() }
         }
-        panel.addView(word)
+        headerRow.addView(word, LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ))
+
+        fun headerPill(label: String, bgColor: Int, onClick: () -> Unit) = TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            minHeight = dp(40)
+            minWidth = dp(40)
+            background = RippleDrawable(
+                ColorStateList.valueOf(Color.argb(0x55, 0xFF, 0xFF, 0xFF)),
+                GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(bgColor)
+                },
+                GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(Color.WHITE)
+                }
+            )
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+
+        val speakBtn = headerPill("🔊", 0x33FFFFFF) { speakSelection() }.apply {
+            textSize = 17f
+        }
+        headerRow.addView(speakBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = dp(8) })
+
+        val sentenceBtn = headerPill(getString(R.string.btn_sentence), 0x4D2E7D32) {
+            toggleSentenceMode()
+        }
+        headerRow.addView(sentenceBtn, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = dp(6) })
+
+        panel.addView(headerRow)
 
         val defs = TextView(this).apply {
             setTextColor(0xFFDDDDDD.toInt())
@@ -476,7 +542,31 @@ class ReaderService : AccessibilityService() {
             panelAtTop = false
             tvWord = word
             tvDefs = defs
+            btnSentence = sentenceBtn
         }
+    }
+
+    private fun speakSelection() {
+        val text = currentMatch?.word ?: return
+        speaker.speak(text, traditional = Prefs.traditional(this)) { err ->
+            handler.post { toast(err) }
+        }
+    }
+
+    private fun toggleSentenceMode() {
+        val snap = snapshot ?: return
+        val sel = selection ?: return
+        val run = snap.runs.getOrNull(sel.run) ?: return
+        if (sentenceMode) {
+            sentenceMode = false
+            select(sel)
+            return
+        }
+        val span = extractSentenceSpan(run.text, sel.index)
+        if (span.isEmpty()) return
+        sentenceMode = true
+        val phrase = run.text.substring(span.first, span.last + 1)
+        applyMatch(run, WordMatch(phrase, span.first, phrase.length, emptyList()))
     }
 
     private fun copySelection() {
@@ -510,6 +600,7 @@ class ReaderService : AccessibilityService() {
     private fun select(ref: CharRef, startsHere: Boolean = false) {
         val snap = snapshot ?: return
         val d = currentDict() ?: return
+        sentenceMode = false
         selection = ref
         val run = snap.runs[ref.run]
         val match = d.matchAt(run.text, ref.index, startsHere) ?: return
@@ -517,25 +608,27 @@ class ReaderService : AccessibilityService() {
     }
 
     /** Grow (⊕) or shrink (⊖) the selection by one character at its right
-     *  edge; the start stays anchored. Growing stops at the end of the text
-     *  run and at non-Chinese characters. */
+     *  edge; the start stays anchored. Growing extends smoothly across phrases. */
     private fun adjustSelection(delta: Int) {
         val snap = snapshot ?: return
         val d = currentDict() ?: return
         val sel = selection ?: return
         val match = currentMatch ?: return
         val run = snap.runs.getOrNull(sel.run) ?: return
+        sentenceMode = false
         val newLen = match.length + delta
         if (newLen < 1) return
         val end = match.start + newLen
         if (end > run.text.length) return
-        if (delta > 0 && !Dictionary.isChinese(run.text[end - 1])) return
         val word = run.text.substring(match.start, end)
         applyMatch(run, WordMatch(word, match.start, newLen, d.lookup(word)))
     }
 
     private fun applyMatch(run: TextRun, match: WordMatch) {
         currentMatch = match
+        btnSentence?.text = getString(
+            if (sentenceMode) R.string.btn_word_mode else R.string.btn_sentence
+        )
 
         val rects = mergeLineRects(
             (match.start until match.start + match.length).mapNotNull { run.rects.getOrNull(it) })
@@ -587,19 +680,29 @@ class ReaderService : AccessibilityService() {
     private fun renderMatch(match: WordMatch) {
         val word = tvWord ?: return
         val defs = tvDefs ?: return
+        translateToken++
 
         val entries = match.entries
+        if (sentenceMode || (entries.isEmpty() && match.length >= 2)) {
+            renderPhraseWithTranslation(match)
+            return
+        }
         if (entries.isEmpty()) {
-            if (match.length in 2..4 && Dictionary.loaded(Prefs.defLang(this)) != null) {
-                renderPerCharBreakdown(match)
+            word.textSize = 30f
+            word.text = match.word
+            val hv = if (Prefs.showHanViet(this)) hanViet?.reading(match.word, null) else null
+            defs.text = if (!hv.isNullOrBlank()) {
+                "${getString(R.string.hanviet_prefix, hv)}\n${getString(R.string.no_entry)}"
             } else {
-                word.text = match.word
-                defs.text = getString(R.string.no_entry)
+                getString(R.string.no_entry)
             }
             return
         }
 
+        word.textSize = if (match.length > 6) 22f else 30f
         val trad = Prefs.traditional(this)
+        val showHv = Prefs.showHanViet(this)
+        val hvEngine = if (showHv) hanViet else null
         fun formOf(e: DictEntry) = if (trad) e.trad else e.simp
 
         // Headword in the preferred script, characters colored by the tones
@@ -619,8 +722,6 @@ class ReaderService : AccessibilityService() {
         val sb = SpannableStringBuilder()
         for ((n, e) in entries.withIndex()) {
             if (n > 0) sb.append("\n\n")
-            // Entries whose headword differs from the big one (e.g. several
-            // traditional forms of the same simplified word) show their form.
             val form = formOf(e)
             if (form != primary) {
                 val s = sb.length
@@ -639,6 +740,15 @@ class ReaderService : AccessibilityService() {
             }
             sb.setSpan(StyleSpan(Typeface.BOLD), pStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             sb.setSpan(RelativeSizeSpan(1.15f), pStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+            hvEngine?.reading(e.simp, e.pinyin, tradWord = e.trad)?.let { hv ->
+                sb.append("   ")
+                val hs = sb.length
+                sb.append(getString(R.string.hanviet_prefix, hv))
+                sb.setSpan(ForegroundColorSpan(0xFFFFCA62.toInt()), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+
             for ((i, def) in e.defs.withIndex()) {
                 sb.append("\n")
                 val s = sb.length
@@ -651,71 +761,163 @@ class ReaderService : AccessibilityService() {
         (defs.parent as? ScrollView)?.scrollTo(0, 0)
     }
 
-    /** A manually grown selection with no exact dictionary entry: keep the
-     *  phrase readable by synthesizing the pronunciation character by
-     *  character, with each character's own entries listed below. */
-    private fun renderPerCharBreakdown(match: WordMatch) {
+    /** Phrase / full-sentence view: shows segmented tone-colored Pinyin,
+     *  Hán-Việt, an online Google Translate meaning, and a word-by-word
+     *  breakdown below. */
+    private fun renderPhraseWithTranslation(match: WordMatch) {
         val word = tvWord ?: return
         val defs = tvDefs ?: return
         val d = currentDict() ?: return
-        val perChar = match.word.map { d.lookup(it.toString()) }
 
-        val readings = perChar.map { entries ->
-            preferredEntry(entries)?.let { Prefs.renderPhonetic(this, it.pinyin).firstOrNull() }
-                ?: Pinyin.Syllable("?", 0)
+        val phrase = match.word
+        word.textSize = when {
+            phrase.length > 18 -> 18f
+            phrase.length > 8 -> 22f
+            else -> 26f
         }
 
-        val head = SpannableStringBuilder(match.word)
-        for (i in readings.indices) {
-            head.setSpan(ForegroundColorSpan(toneColor(readings[i].tone)),
-                i, i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val segWords = sentenceWords(phrase, 8, d::lookup)
+        val showHv = Prefs.showHanViet(this)
+        val hvEngine = if (showHv) hanViet else null
+
+        // Colorize the phrase characters using the segmented word readings.
+        val head = SpannableStringBuilder(phrase)
+        var searchFrom = 0
+        val allSyllables = ArrayList<Pinyin.Syllable>()
+        for (sw in segWords) {
+            val best = preferredEntry(sw.entries)
+            val syls = if (best != null) Prefs.renderPhonetic(this, best.pinyin)
+            else sw.text.map { Pinyin.Syllable("?", 0) }
+            allSyllables.addAll(syls)
+            val pos = phrase.indexOf(sw.text, searchFrom)
+            if (pos >= 0) {
+                if (syls.size == sw.text.length) {
+                    for (i in syls.indices) {
+                        head.setSpan(
+                            ForegroundColorSpan(toneColor(syls[i].tone)),
+                            pos + i, pos + i + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                    }
+                }
+                searchFrom = pos + sw.text.length
+            }
         }
         word.text = head
 
-        val sb = SpannableStringBuilder()
-        for ((i, syl) in readings.withIndex()) {
-            if (i > 0) sb.append(" ")
-            val s = sb.length
-            sb.append(syl.text)
-            sb.setSpan(ForegroundColorSpan(toneColor(syl.tone)), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        }
-        sb.setSpan(StyleSpan(Typeface.BOLD), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(RelativeSizeSpan(1.15f), 0, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        val targetLang = OnlineTranslator.targetLangFor(Prefs.defLang(this))
+        val cached = OnlineTranslator.cached(phrase, targetLang)
 
-        sb.append("\n")
-        var s = sb.length
-        sb.append(getString(R.string.no_entry_breakdown))
-        sb.setSpan(ForegroundColorSpan(0xFF777777.toInt()), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        sb.setSpan(RelativeSizeSpan(0.85f), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        fun buildBody(translation: String?, isLoading: Boolean, isError: Boolean): SpannableStringBuilder {
+            val sb = SpannableStringBuilder()
 
-        for ((i, allEntries) in perChar.withIndex()) {
-            // List the preferred reading first.
-            val entries = allEntries.sortedWith(ENTRY_PREFERENCE)
-            sb.append("\n\n")
-            s = sb.length
-            sb.append(match.word[i]).append("  ")
-            sb.setSpan(StyleSpan(Typeface.BOLD), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(ForegroundColorSpan(Color.WHITE), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            if (entries.isEmpty()) {
-                s = sb.length
-                sb.append(getString(R.string.no_entry))
-                sb.setSpan(ForegroundColorSpan(0xFF777777.toInt()), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                continue
+            // 1. Full phrase translation prominently at the top
+            val ts = sb.length
+            when {
+                !translation.isNullOrBlank() -> {
+                    sb.append(translation)
+                    sb.setSpan(ForegroundColorSpan(0xFF8CE0A8.toInt()), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(StyleSpan(Typeface.BOLD), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(RelativeSizeSpan(1.12f), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                isLoading -> {
+                    sb.append(getString(R.string.translating_phrase))
+                    sb.setSpan(ForegroundColorSpan(0xFF9E9E9E.toInt()), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                isError -> {
+                    sb.append(getString(R.string.translate_failed))
+                    sb.setSpan(ForegroundColorSpan(0xFFE57373.toInt()), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
-            for ((n, e) in entries.withIndex()) {
-                if (n > 0) sb.append("\n     ")
-                s = sb.length
-                sb.append(Prefs.renderPhonetic(this, e.pinyin).joinToString(" ") { it.text })
-                val tone = Prefs.renderPhonetic(this, e.pinyin).firstOrNull()?.tone ?: 0
-                sb.setSpan(ForegroundColorSpan(toneColor(tone)), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                s = sb.length
-                e.language?.let { sb.append(" ").append(it) }
-                sb.append(" — ").append(e.defs.joinToString("; "))
-                sb.setSpan(ForegroundColorSpan(0xFFDDDDDD.toInt()), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+            // 2. Full segmented Pinyin
+            if (allSyllables.isNotEmpty()) {
+                sb.append("\n\n")
+                val pStart = sb.length
+                for ((i, syl) in allSyllables.withIndex()) {
+                    if (i > 0) sb.append(" ")
+                    val s = sb.length
+                    sb.append(syl.text)
+                    sb.setSpan(ForegroundColorSpan(toneColor(syl.tone)), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                sb.setSpan(StyleSpan(Typeface.BOLD), pStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
+
+            // 3. Full Hán-Việt reading
+            hvEngine?.readingForWords(segWords)?.let { hv ->
+                sb.append("\n")
+                val hs = sb.length
+                sb.append(getString(R.string.hanviet_prefix, hv))
+                sb.setSpan(ForegroundColorSpan(0xFFFFCA62.toInt()), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(StyleSpan(Typeface.BOLD), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+
+            // 4. Segmented word-by-word breakdown
+            if (segWords.isNotEmpty()) {
+                sb.append("\n\n")
+                val bs = sb.length
+                sb.append(getString(R.string.no_entry_breakdown))
+                sb.setSpan(ForegroundColorSpan(0xFF888888.toInt()), bs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(0.88f), bs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+                for (sw in segWords) {
+                    val best = preferredEntry(sw.entries)
+                    sb.append("\n")
+                    val ws = sb.length
+                    sb.append(sw.text).append("  ")
+                    sb.setSpan(StyleSpan(Typeface.BOLD), ws, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(ForegroundColorSpan(Color.WHITE), ws, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+                    if (best == null) {
+                        val ns = sb.length
+                        sb.append(getString(R.string.no_entry))
+                        sb.setSpan(ForegroundColorSpan(0xFF777777.toInt()), ns, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    } else {
+                        val syls = Prefs.renderPhonetic(this, best.pinyin)
+                        val ps = sb.length
+                        sb.append(syls.joinToString(" ") { it.text })
+                        val tone = syls.firstOrNull()?.tone ?: 0
+                        sb.setSpan(ForegroundColorSpan(toneColor(tone)), ps, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+
+                        hvEngine?.reading(best.simp, best.pinyin, tradWord = best.trad)?.let { hv ->
+                            val hs = sb.length
+                            sb.append(" [").append(hv).append("]")
+                            sb.setSpan(ForegroundColorSpan(0xFFFFCA62.toInt()), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
+
+                        val ds = sb.length
+                        sb.append(" — ").append(best.defs.take(2).joinToString("; "))
+                        sb.setSpan(ForegroundColorSpan(0xFFCCCCCC.toInt()), ds, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+            }
+            return sb
         }
-        defs.text = sb
+
+        if (cached != null) {
+            defs.text = buildBody(cached, isLoading = false, isError = false)
+            (defs.parent as? ScrollView)?.scrollTo(0, 0)
+            return
+        }
+
+        defs.text = buildBody(null, isLoading = true, isError = false)
         (defs.parent as? ScrollView)?.scrollTo(0, 0)
+
+        val token = translateToken
+        translateExecutor.execute {
+            val result = OnlineTranslator.translate(phrase, targetLang)
+            handler.post {
+                if (token != translateToken || overlay == null) return@post
+                val tv = tvDefs ?: return@post
+                result.fold(
+                    onSuccess = { translated ->
+                        tv.text = buildBody(translated, isLoading = false, isError = false)
+                    },
+                    onFailure = {
+                        tv.text = buildBody(null, isLoading = false, isError = true)
+                    }
+                )
+            }
+        }
     }
 
     /** One box around the whole word rather than per character: union

@@ -68,3 +68,38 @@ internal fun readingPreviews(entries: List<DictEntry>): List<ReadingPreview> =
             ReadingPreview(alternatives.first().pinyin, alternatives.flatMap { it.defs }
                 .filter(String::isNotBlank).distinct().sortedBy(::isSecondaryGloss).take(3))
         }
+
+private val SENTENCE_DELIMITERS = setOf('。', '！', '？', '!', '?', '\n', '\r', '；', ';')
+
+/**
+ * Extracts a phrase/sentence span around [anchorIndex] for full-sentence
+ * translation. Short UI runs (<= [maxLen] chars) are returned in full (trimmed);
+ * longer paragraphs are clipped to the containing sentence around the tap.
+ */
+internal fun extractSentenceSpan(text: String, anchorIndex: Int, maxLen: Int = 120): IntRange {
+    if (text.isEmpty()) return 0 until 0
+    val anchor = anchorIndex.coerceIn(0, text.lastIndex)
+
+    fun trimBounds(s0: Int, e0: Int): IntRange {
+        var s = s0.coerceIn(0, text.length)
+        var e = e0.coerceIn(s, text.length)
+        while (s < e && text[s].isWhitespace()) s++
+        while (e > s && text[e - 1].isWhitespace()) e--
+        return s until e
+    }
+
+    if (text.length <= maxLen) return trimBounds(0, text.length)
+
+    var start = anchor
+    while (start > 0 && text[start - 1] !in SENTENCE_DELIMITERS) start--
+    var end = anchor + 1
+    while (end < text.length && text[end - 1] !in SENTENCE_DELIMITERS) end++
+
+    val trimmed = trimBounds(start, end)
+    if (trimmed.last - trimmed.first + 1 <= maxLen) return trimmed
+
+    val half = maxLen / 2
+    val winStart = (anchor - half).coerceAtLeast(trimmed.first)
+    val winEnd = (winStart + maxLen).coerceAtMost(trimmed.last + 1)
+    return trimBounds(winStart, winEnd)
+}
