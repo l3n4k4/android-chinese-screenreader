@@ -453,6 +453,7 @@ class ReaderService : AccessibilityService() {
         // ---- compact definition panel
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            isClickable = true
             background = GradientDrawable().apply {
                 cornerRadius = dp(16).toFloat()
                 setColor(0xF5222222.toInt())
@@ -644,8 +645,27 @@ class ReaderService : AccessibilityService() {
 
     private fun onScreenTapped(x: Float, y: Float) {
         val snap = snapshot ?: return
-        val ref = snap.hitTest(x, y, dp(16).toFloat()) ?: return
+        val ref = snap.hitTest(x, y, dp(16).toFloat())
+        if (ref == null) {
+            if (panelView?.visibility == View.VISIBLE) clearSelection()
+            return
+        }
         select(ref)
+    }
+
+    /** Hides the current translation card and clears the highlight while
+     *  staying in reading mode (bringing back the floating ✕ bubble). */
+    private fun clearSelection() {
+        translateToken++
+        if (::speaker.isInitialized) speaker.stop()
+        selection = null
+        currentMatch = null
+        sentenceMode = false
+        lastHighlightRects = emptyList()
+        highlightView?.rects = emptyList()
+        panelView?.visibility = View.GONE
+        setButtonVisible(true)
+        raiseButton()
     }
 
     private fun step(delta: Int) {
