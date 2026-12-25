@@ -21,6 +21,48 @@ internal fun bilingualEntries(
     secondaryLabel: String = "DE",
 ) = primary.map { it.copy(language = primaryLabel) } + secondary.map { it.copy(language = secondaryLabel) }
 
+internal data class GroupedEntry(
+    val form: String,
+    val trad: String,
+    val simp: String,
+    val pinyin: String,
+    val sections: List<Pair<String?, List<String>>>,
+)
+
+/**
+ * Merges bilingual entries that share the same headword and pronunciation so
+ * Pinyin and Hán-Việt are rendered once above compact per-language glosses
+ * (e.g. VI + EN) instead of repeating the whole header block.
+ */
+internal fun groupEntriesByReading(entries: List<DictEntry>, traditional: Boolean): List<GroupedEntry> {
+    if (entries.isEmpty()) return emptyList()
+    val grouped = LinkedHashMap<Pair<String, String>, MutableList<DictEntry>>()
+    for (e in entries) {
+        val form = if (traditional) e.trad else e.simp
+        val key = form to e.pinyin.lowercase(java.util.Locale.ROOT)
+        grouped.getOrPut(key) { ArrayList(2) }.add(e)
+    }
+    return grouped.values.map { list ->
+        val first = list.first()
+        val form = if (traditional) first.trad else first.simp
+        val byLang = LinkedHashMap<String?, LinkedHashSet<String>>()
+        for (e in list) {
+            val bucket = byLang.getOrPut(e.language) { LinkedHashSet() }
+            for (d in e.defs) {
+                val trimmed = d.trim()
+                if (trimmed.isNotEmpty()) bucket.add(trimmed)
+            }
+        }
+        GroupedEntry(
+            form = form,
+            trad = first.trad,
+            simp = first.simp,
+            pinyin = first.pinyin,
+            sections = byLang.entries.map { it.key to it.value.toList() },
+        )
+    }
+}
+
 data class WordMatch(
     val word: String,
     val start: Int,

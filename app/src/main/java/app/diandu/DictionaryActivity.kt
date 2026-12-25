@@ -1000,23 +1000,41 @@ class DictionaryActivity : Activity() {
                 })
             }
         }
-        val targetLang = OnlineTranslator.targetLangFor(Prefs.defLang(this))
+        val defLang = Prefs.defLang(this)
+        val dualViEn = defLang == Dictionary.LANG_VI_EN
+        val targetLang = OnlineTranslator.targetLangFor(defLang)
         val cached = OnlineTranslator.cached(text, targetLang)
-        val tvTrans = label(cached ?: getString(R.string.translating_phrase), 16f, true).apply {
+        val cachedEn = if (dualViEn) OnlineTranslator.cached(text, "en") else null
+        val tvTrans = label(
+            if (cached != null) (if (dualViEn) "VI: $cached" else cached)
+            else getString(R.string.translating_phrase),
+            16f, true
+        ).apply {
             setTextColor(if (cached != null) colors.ink else colors.muted)
         }
         card.addView(tvTrans)
+        val tvTransEn = if (dualViEn) {
+            label(cachedEn?.let { "EN: $it" }.orEmpty(), 15f).apply {
+                setTextColor(colors.muted)
+                setPadding(0, dp(3), 0, 0)
+                visibility = if (cachedEn != null) View.VISIBLE else View.GONE
+            }.also { card.addView(it) }
+        } else null
         results.addView(card, LinearLayout.LayoutParams(-1, -2).apply {
             bottomMargin = dp(12)
         })
-        if (cached != null) return
+        if (cached != null && (!dualViEn || cachedEn != null)) return
         translateExecutor.execute {
-            val res = OnlineTranslator.translate(text, targetLang)
+            val res = if (cached != null) Result.success(cached)
+            else OnlineTranslator.translate(text, targetLang)
+            val enText = if (dualViEn) {
+                cachedEn ?: OnlineTranslator.translate(text, "en").getOrNull()
+            } else null
             runOnUiThread {
                 if (isDestroyed || version != searchVersion) return@runOnUiThread
                 res.fold(
                     onSuccess = {
-                        tvTrans.text = it
+                        tvTrans.text = if (dualViEn) "VI: $it" else it
                         tvTrans.setTextColor(colors.ink)
                     },
                     onFailure = {
@@ -1024,6 +1042,10 @@ class DictionaryActivity : Activity() {
                         tvTrans.setTextColor(colors.muted)
                     }
                 )
+                if (tvTransEn != null && !enText.isNullOrBlank()) {
+                    tvTransEn.text = "EN: $enText"
+                    tvTransEn.visibility = View.VISIBLE
+                }
             }
         }
     }

@@ -63,4 +63,18 @@ class HanVietTest {
         assertEquals("en", OnlineTranslator.targetLangFor(Dictionary.LANG_EN))
         assertEquals("de", OnlineTranslator.targetLangFor(Dictionary.LANG_DE))
     }
+
+    @Test
+    fun groupEntriesMergesBilingualSameReading() {
+        val entries = listOf(
+            DictEntry("鎖屏", "锁屏", "suo3 ping2", listOf("màn hình khóa"), language = "VI"),
+            DictEntry("鎖屏", "锁屏", "suo3 ping2", listOf("lock screen", "to lock screen"), language = "EN"),
+        )
+        val grouped = groupEntriesByReading(entries, traditional = false)
+        assertEquals(1, grouped.size)
+        assertEquals("锁屏", grouped[0].form)
+        assertEquals(2, grouped[0].sections.size)
+        assertEquals("VI", grouped[0].sections[0].first)
+        assertEquals("EN", grouped[0].sections[1].first)
+    }
 }

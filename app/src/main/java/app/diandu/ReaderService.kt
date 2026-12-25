@@ -59,10 +59,12 @@ class ReaderService : AccessibilityService() {
     private var overlay: FrameLayout? = null
     private var highlightView: HighlightView? = null
     private var panelView: LinearLayout? = null
+    private var defsScrollView: BoundedScrollView? = null
     private var panelAtTop = false
     private var tvWord: TextView? = null
     private var tvDefs: TextView? = null
     private var btnSentence: TextView? = null
+    private var lastHighlightRects: List<RectF> = emptyList()
 
     private var messageView: View? = null
     private val hideMessageRunnable = Runnable { hideMessage() }
@@ -358,10 +360,12 @@ class ReaderService : AccessibilityService() {
         overlay = null
         highlightView = null
         panelView = null
+        defsScrollView = null
         panelAtTop = false
         tvWord = null
         tvDefs = null
         btnSentence = null
+        lastHighlightRects = emptyList()
     }
 
     // ------------------------------------------------------------ overlay UI
@@ -446,15 +450,15 @@ class ReaderService : AccessibilityService() {
         root.addView(highlight, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
 
-        // ---- bottom definition panel
+        // ---- compact definition panel
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable().apply {
-                cornerRadius = dp(18).toFloat()
+                cornerRadius = dp(16).toFloat()
                 setColor(0xF5222222.toInt())
                 setStroke(dp(1), 0x33FFFFFF)
             }
-            setPadding(dp(18), dp(14), dp(18), dp(10))
+            setPadding(dp(14), dp(10), dp(14), dp(6))
             elevation = dp(8).toFloat()
         }
 
@@ -464,9 +468,9 @@ class ReaderService : AccessibilityService() {
         }
         val word = TextView(this).apply {
             setTextColor(Color.WHITE)
-            textSize = 30f
+            textSize = 26f
             typeface = Typeface.DEFAULT_BOLD
-            maxLines = 4
+            maxLines = 3
             ellipsize = android.text.TextUtils.TruncateAt.END
             // The headword doubles as the copy button.
             setOnClickListener { copySelection() }
@@ -478,20 +482,20 @@ class ReaderService : AccessibilityService() {
         fun headerPill(label: String, bgColor: Int, onClick: () -> Unit) = TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            textSize = 14f
+            textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            minHeight = dp(40)
-            minWidth = dp(40)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            minHeight = dp(36)
+            minWidth = dp(36)
             background = RippleDrawable(
                 ColorStateList.valueOf(Color.argb(0x55, 0xFF, 0xFF, 0xFF)),
                 GradientDrawable().apply {
-                    cornerRadius = dp(12).toFloat()
+                    cornerRadius = dp(10).toFloat()
                     setColor(bgColor)
                 },
                 GradientDrawable().apply {
-                    cornerRadius = dp(12).toFloat()
+                    cornerRadius = dp(10).toFloat()
                     setColor(Color.WHITE)
                 }
             )
@@ -500,11 +504,11 @@ class ReaderService : AccessibilityService() {
         }
 
         val speakBtn = headerPill("🔊", 0x33FFFFFF) { speakSelection() }.apply {
-            textSize = 17f
+            textSize = 16f
         }
         headerRow.addView(speakBtn, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = dp(8) })
+        ).apply { leftMargin = dp(6) })
 
         val sentenceBtn = headerPill(getString(R.string.btn_sentence), 0x4D2E7D32) {
             toggleSentenceMode()
@@ -517,24 +521,19 @@ class ReaderService : AccessibilityService() {
 
         val defs = TextView(this).apply {
             setTextColor(0xFFDDDDDD.toInt())
-            textSize = 15f
-            setLineSpacing(dp(3).toFloat(), 1f)
+            textSize = 14.5f
+            setLineSpacing(dp(2).toFloat(), 1f)
         }
-        val scroll = object : ScrollView(this) {
-            override fun onMeasure(w: Int, h: Int) {
-                val cap = MeasureSpec.makeMeasureSpec(
-                    resources.displayMetrics.heightPixels / 3, MeasureSpec.AT_MOST)
-                super.onMeasure(w, cap)
-            }
-        }.apply {
+        val scroll = BoundedScrollView(this).apply {
+            maxHeightPx = resources.displayMetrics.heightPixels / 3
             isVerticalScrollBarEnabled = true
             addView(defs)
         }
         panel.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(6) })
+        ).apply { topMargin = dp(4) })
 
-        // ---- navigation row
+        // ---- compact single-row navigation bar (includes dictionary shortcut)
         val nav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -542,13 +541,10 @@ class ReaderService : AccessibilityService() {
         fun navButton(label: String, onClick: () -> Unit) = TextView(this).apply {
             text = label
             setTextColor(Color.WHITE)
-            textSize = 20f
+            textSize = 18f
             gravity = Gravity.CENTER
-            // Padding is invisible (transparent background) but extends the tap target;
-            // 48dp minimum height matches the platform accessibility guideline.
-            setPadding(dp(12), dp(14), dp(12), dp(14))
-            minHeight = dp(48)
-            // Bounded ripple confined to a rounded rect, so a press flashes visibly.
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            minHeight = dp(40)
             background = RippleDrawable(
                 ColorStateList.valueOf(Color.argb(0x50, 0xFF, 0xFF, 0xFF)),
                 null,
@@ -568,25 +564,25 @@ class ReaderService : AccessibilityService() {
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         nav.addView(navButton("▶") { step(+1) },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        nav.addView(navButton("✕") { exitReadingMode() },
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        panel.addView(nav, LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = dp(4) })
-
-        panel.addView(navButton("Open in dictionary") {
+        nav.addView(navButton("📖") {
             val selected = currentMatch?.word ?: return@navButton
             exitReadingMode()
             startActivity(Intent(this, DictionaryActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 .putExtra(DictionaryActivity.EXTRA_WORD, selected))
-        }.apply { textSize = 15f })
+        }.apply { contentDescription = "Open in dictionary" },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        nav.addView(navButton("✕") { exitReadingMode() },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        panel.addView(nav, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(2) })
 
         panel.visibility = View.GONE
         root.addView(panel, FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM
-        ).apply { leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(14) })
+        ).apply { leftMargin = dp(10); rightMargin = dp(10); bottomMargin = dp(10) })
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
@@ -600,6 +596,7 @@ class ReaderService : AccessibilityService() {
             overlay = root
             highlightView = highlight
             panelView = panel
+            defsScrollView = scroll
             panelAtTop = false
             tvWord = word
             tvDefs = defs
@@ -727,30 +724,35 @@ class ReaderService : AccessibilityService() {
 
         val rects = mergeLineRects(
             (match.start until match.start + match.length).mapNotNull { run.rects.getOrNull(it) })
+        lastHighlightRects = rects
         highlightView?.rects = rects
 
+        // Pre-dock and cap the scroll area before measuring so the panel never
+        // covers the highlighted text even when showing VI + EN + Hán-Việt.
+        panelView?.let { panel ->
+            panel.visibility = View.VISIBLE
+            dockPanelAwayFrom(rects)
+        }
         renderMatch(match)
 
         // With a selection on screen the panel takes over from the ✕ bubble.
         setButtonVisible(false)
-        panelView?.let { panel ->
-            panel.visibility = View.VISIBLE
-            // Dock after layout so the measured height reflects this content.
-            panel.post { dockPanelAwayFrom(rects) }
-        }
+        panelView?.post { dockPanelAwayFrom(rects) }
     }
 
-    /** Docks the panel at the bottom unless it would cover the selection,
-     *  in which case it moves to the top (staying at the bottom if the
-     *  selection would collide with both positions). */
+    /**
+     * Docks the panel on whichever side of the highlighted text has more
+     * unobstructed room and dynamically caps the scrollable body height so
+     * multi-language cards (Hán-Việt + VI + EN) never overlap the selection.
+     */
     private fun dockPanelAwayFrom(rects: List<RectF>) {
         val panel = panelView ?: return
         val root = overlay ?: return
-        if (rects.isEmpty() || panel.height == 0) return
+        val scroll = defsScrollView ?: return
+        if (rects.isEmpty() || root.height == 0) return
+
         val sel = RectF(rects[0])
         for (r in rects) sel.union(r)
-        val pad = dp(20).toFloat()
-        sel.inset(-pad, -pad)
 
         val loc = IntArray(2)
         root.getLocationOnScreen(loc)
@@ -758,18 +760,60 @@ class ReaderService : AccessibilityService() {
         val rootBottom = rootTop + root.height
         @Suppress("DEPRECATION")
         val topInset = root.rootWindowInsets?.systemWindowInsetTop ?: 0
-        val h = panel.height.toFloat()
+        @Suppress("DEPRECATION")
+        val bottomInset = root.rootWindowInsets?.systemWindowInsetBottom ?: 0
 
-        val overlapsBottom = sel.bottom > rootBottom - dp(14) - h
-        val overlapsTop = sel.top < rootTop + topInset + dp(10) + h
-        val wantTop = overlapsBottom && !overlapsTop
-        if (wantTop == panelAtTop) return
-        panelAtTop = wantTop
+        val gap = dp(12).toFloat()
+        val margin = dp(10).toFloat()
+        val spaceBelow = (rootBottom - bottomInset - margin) - (sel.bottom + gap)
+        val spaceAbove = (sel.top - gap) - (rootTop + topInset + margin)
+
+        // Approximate non-scroll chrome inside the panel (header + nav + padding).
+        val chrome = if (panel.height > 0 && scroll.height > 0) {
+            (panel.height - scroll.height).coerceAtLeast(dp(96))
+        } else {
+            dp(110)
+        }
+
+        // Prefer bottom when it fits comfortably (>= 260dp total), otherwise pick
+        // whichever side gives more unobstructed vertical space.
+        val wantTop = spaceBelow < dp(260) && spaceAbove > spaceBelow
+        val availableTotal = (if (wantTop) spaceAbove else spaceBelow).toInt()
+        val defaultCap = (root.height * 34) / 100
+        val newScrollCap = (availableTotal - chrome).coerceIn(dp(96), defaultCap)
+
+        if (scroll.maxHeightPx != newScrollCap) {
+            scroll.maxHeightPx = newScrollCap
+            scroll.requestLayout()
+        }
+
         val lp = panel.layoutParams as FrameLayout.LayoutParams
-        lp.gravity = if (wantTop) Gravity.TOP else Gravity.BOTTOM
-        lp.topMargin = if (wantTop) topInset + dp(10) else 0
-        lp.bottomMargin = if (wantTop) 0 else dp(14)
-        panel.layoutParams = lp
+        val targetGravity = if (wantTop) Gravity.TOP else Gravity.BOTTOM
+        val targetTop = if (wantTop) topInset + dp(8) else 0
+        val targetBottom = if (wantTop) 0 else bottomInset + dp(10)
+        if (panelAtTop != wantTop || lp.gravity != targetGravity ||
+            lp.topMargin != targetTop || lp.bottomMargin != targetBottom
+        ) {
+            panelAtTop = wantTop
+            lp.gravity = targetGravity
+            lp.topMargin = targetTop
+            lp.bottomMargin = targetBottom
+            panel.layoutParams = lp
+        }
+    }
+
+    private fun appendLangTag(sb: SpannableStringBuilder, tag: String) {
+        val color = when (tag) {
+            "VI" -> 0xFF8CE0A8.toInt()
+            "EN" -> 0xFF81D4FA.toInt()
+            "DE" -> 0xFFCE93D8.toInt()
+            else -> 0xFFB0BEC5.toInt()
+        }
+        val s = sb.length
+        sb.append(tag).append("  ")
+        sb.setSpan(ForegroundColorSpan(color), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(StyleSpan(Typeface.BOLD), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        sb.setSpan(RelativeSizeSpan(0.88f), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
 
     private fun renderMatch(match: WordMatch) {
@@ -783,7 +827,7 @@ class ReaderService : AccessibilityService() {
             return
         }
         if (entries.isEmpty()) {
-            word.textSize = 30f
+            word.textSize = 26f
             word.text = match.word
             val hv = if (Prefs.showHanViet(this)) hanViet?.reading(match.word, null) else null
             defs.text = if (!hv.isNullOrBlank()) {
@@ -794,7 +838,7 @@ class ReaderService : AccessibilityService() {
             return
         }
 
-        word.textSize = if (match.length > 6) 22f else 30f
+        word.textSize = if (match.length > 6) 20f else 26f
         val trad = Prefs.traditional(this)
         val showHv = Prefs.showHanViet(this)
         val hvEngine = if (showHv) hanViet else null
@@ -814,51 +858,68 @@ class ReaderService : AccessibilityService() {
         }
         word.text = head
 
+        // Group bilingual entries by (form, pinyin) so Pinyin & Hán-Việt appear
+        // ONCE per reading with compact VI / EN lines underneath.
+        val grouped = groupEntriesByReading(entries, trad)
+        val compactMultiLang = grouped.any { it.sections.size > 1 }
         val sb = SpannableStringBuilder()
-        for ((n, e) in entries.withIndex()) {
+        for ((n, g) in grouped.withIndex()) {
             if (n > 0) sb.append("\n\n")
-            val form = formOf(e)
-            if (form != primary) {
+            if (g.form != primary) {
                 val s = sb.length
-                sb.append(form).append("  ")
+                sb.append(g.form).append("  ")
                 sb.setSpan(ForegroundColorSpan(Color.WHITE), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.setSpan(StyleSpan(Typeface.BOLD), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.setSpan(RelativeSizeSpan(1.15f), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(1.08f), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
-            e.language?.let { sb.append(it).append("  ") }
             val pStart = sb.length
-            for ((i, syl) in Prefs.renderPhonetic(this, e.pinyin).withIndex()) {
+            for ((i, syl) in Prefs.renderPhonetic(this, g.pinyin).withIndex()) {
                 if (i > 0) sb.append(" ")
                 val s = sb.length
                 sb.append(syl.text)
                 sb.setSpan(ForegroundColorSpan(toneColor(syl.tone)), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             sb.setSpan(StyleSpan(Typeface.BOLD), pStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-            sb.setSpan(RelativeSizeSpan(1.15f), pStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            sb.setSpan(RelativeSizeSpan(1.08f), pStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
-            hvEngine?.reading(e.simp, e.pinyin, tradWord = e.trad)?.let { hv ->
-                sb.append("   ")
+            hvEngine?.reading(g.simp, g.pinyin, tradWord = g.trad)?.let { hv ->
+                sb.append("  ·  ")
                 val hs = sb.length
                 sb.append(getString(R.string.hanviet_prefix, hv))
                 sb.setSpan(ForegroundColorSpan(0xFFFFCA62.toInt()), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 sb.setSpan(StyleSpan(Typeface.BOLD), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
 
-            for ((i, def) in e.defs.withIndex()) {
-                sb.append("\n")
-                val s = sb.length
-                sb.append("${i + 1}. ")
-                sb.setSpan(ForegroundColorSpan(0xFF777777.toInt()), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.append(def)
+            for ((langTag, glosses) in g.sections) {
+                if (compactMultiLang && langTag != null) {
+                    // Compact single-line-per-language format so VI + EN fit together cleanly.
+                    sb.append("\n")
+                    appendLangTag(sb, langTag)
+                    sb.append(glosses.joinToString("; "))
+                } else {
+                    if (langTag != null) {
+                        sb.append("\n")
+                        appendLangTag(sb, langTag)
+                        sb.append(glosses.joinToString("; "))
+                    } else {
+                        for ((i, def) in glosses.withIndex()) {
+                            sb.append("\n")
+                            val s = sb.length
+                            sb.append("${i + 1}. ")
+                            sb.setSpan(ForegroundColorSpan(0xFF777777.toInt()), s, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            sb.append(def)
+                        }
+                    }
+                }
             }
         }
         defs.text = sb
-        (defs.parent as? ScrollView)?.scrollTo(0, 0)
+        defsScrollView?.scrollTo(0, 0)
     }
 
-    /** Phrase / full-sentence view: shows segmented tone-colored Pinyin,
-     *  Hán-Việt, an online Google Translate meaning, and a word-by-word
-     *  breakdown below. */
+    /** Phrase / full-sentence view: shows compact online translation (both VI
+     *  and EN in bilingual mode), segmented tone-colored Pinyin, Hán-Việt, and
+     *  a clean word-by-word breakdown below. */
     private fun renderPhraseWithTranslation(match: WordMatch) {
         val word = tvWord ?: return
         val defs = tvDefs ?: return
@@ -866,11 +927,13 @@ class ReaderService : AccessibilityService() {
 
         val phrase = match.word
         word.textSize = when {
-            phrase.length > 18 -> 18f
-            phrase.length > 8 -> 22f
-            else -> 26f
+            phrase.length > 18 -> 17f
+            phrase.length > 8 -> 20f
+            else -> 24f
         }
 
+        val defLang = Prefs.defLang(this)
+        val dualViEn = defLang == Dictionary.LANG_VI_EN
         val segWords = sentenceWords(phrase, 8, d::lookup)
         val showHv = Prefs.showHanViet(this)
         val hvEngine = if (showHv) hanViet else null
@@ -899,34 +962,50 @@ class ReaderService : AccessibilityService() {
         }
         word.text = head
 
-        val targetLang = OnlineTranslator.targetLangFor(Prefs.defLang(this))
-        val cached = OnlineTranslator.cached(phrase, targetLang)
+        val primaryTarget = OnlineTranslator.targetLangFor(defLang)
+        val cachedPrimary = OnlineTranslator.cached(phrase, primaryTarget)
+        val cachedEn = if (dualViEn) OnlineTranslator.cached(phrase, "en") else null
 
-        fun buildBody(translation: String?, isLoading: Boolean, isError: Boolean): SpannableStringBuilder {
+        fun buildBody(
+            primaryTrans: String?,
+            enTrans: String?,
+            isLoading: Boolean,
+            isError: Boolean,
+        ): SpannableStringBuilder {
             val sb = SpannableStringBuilder()
 
-            // 1. Full phrase translation prominently at the top
-            val ts = sb.length
+            // 1. Full phrase translation(s) compactly at the top
             when {
-                !translation.isNullOrBlank() -> {
-                    sb.append(translation)
+                !primaryTrans.isNullOrBlank() -> {
+                    if (dualViEn) appendLangTag(sb, "VI")
+                    val ts = sb.length
+                    sb.append(primaryTrans)
                     sb.setSpan(ForegroundColorSpan(0xFF8CE0A8.toInt()), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(StyleSpan(Typeface.BOLD), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    sb.setSpan(RelativeSizeSpan(1.12f), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(RelativeSizeSpan(1.06f), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (dualViEn && !enTrans.isNullOrBlank()) {
+                        sb.append("\n")
+                        appendLangTag(sb, "EN")
+                        val es = sb.length
+                        sb.append(enTrans)
+                        sb.setSpan(ForegroundColorSpan(0xFF81D4FA.toInt()), es, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
                 }
                 isLoading -> {
+                    val ts = sb.length
                     sb.append(getString(R.string.translating_phrase))
                     sb.setSpan(ForegroundColorSpan(0xFF9E9E9E.toInt()), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 isError -> {
+                    val ts = sb.length
                     sb.append(getString(R.string.translate_failed))
                     sb.setSpan(ForegroundColorSpan(0xFFE57373.toInt()), ts, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
             }
 
-            // 2. Full segmented Pinyin
+            // 2. Compact Pinyin + Hán-Việt block (single newline spacing)
             if (allSyllables.isNotEmpty()) {
-                sb.append("\n\n")
+                sb.append("\n")
                 val pStart = sb.length
                 for ((i, syl) in allSyllables.withIndex()) {
                     if (i > 0) sb.append(" ")
@@ -937,7 +1016,6 @@ class ReaderService : AccessibilityService() {
                 sb.setSpan(StyleSpan(Typeface.BOLD), pStart, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
 
-            // 3. Full Hán-Việt reading
             hvEngine?.readingForWords(segWords)?.let { hv ->
                 sb.append("\n")
                 val hs = sb.length
@@ -946,19 +1024,19 @@ class ReaderService : AccessibilityService() {
                 sb.setSpan(StyleSpan(Typeface.BOLD), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
 
-            // 4. Segmented word-by-word breakdown
+            // 3. Compact segmented word-by-word breakdown (shows both VI + EN when bilingual)
             if (segWords.isNotEmpty()) {
                 sb.append("\n\n")
                 val bs = sb.length
                 sb.append(getString(R.string.no_entry_breakdown))
                 sb.setSpan(ForegroundColorSpan(0xFF888888.toInt()), bs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                sb.setSpan(RelativeSizeSpan(0.88f), bs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                sb.setSpan(RelativeSizeSpan(0.85f), bs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
                 for (sw in segWords) {
                     val best = preferredEntry(sw.entries)
                     sb.append("\n")
                     val ws = sb.length
-                    sb.append(sw.text).append("  ")
+                    sb.append(sw.text).append(" ")
                     sb.setSpan(StyleSpan(Typeface.BOLD), ws, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     sb.setSpan(ForegroundColorSpan(Color.WHITE), ws, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
 
@@ -979,38 +1057,58 @@ class ReaderService : AccessibilityService() {
                             sb.setSpan(ForegroundColorSpan(0xFFFFCA62.toInt()), hs, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         }
 
-                        val ds = sb.length
-                        sb.append(" — ").append(best.defs.take(2).joinToString("; "))
-                        sb.setSpan(ForegroundColorSpan(0xFFCCCCCC.toInt()), ds, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        if (dualViEn) {
+                            val viEntry = preferredEntry(sw.entries.filter { it.language == "VI" })
+                            val enEntry = preferredEntry(sw.entries.filter { it.language == "EN" })
+                            val parts = buildList {
+                                viEntry?.defs?.firstOrNull()?.let { add(it) }
+                                enEntry?.defs?.firstOrNull()?.let { add(it) }
+                            }
+                            if (parts.isNotEmpty()) {
+                                val ds = sb.length
+                                sb.append(" — ").append(parts.joinToString(" · "))
+                                sb.setSpan(ForegroundColorSpan(0xFFCCCCCC.toInt()), ds, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            }
+                        } else {
+                            val ds = sb.length
+                            sb.append(" — ").append(best.defs.take(2).joinToString("; "))
+                            sb.setSpan(ForegroundColorSpan(0xFFCCCCCC.toInt()), ds, sb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
                     }
                 }
             }
             return sb
         }
 
-        if (cached != null) {
-            defs.text = buildBody(cached, isLoading = false, isError = false)
-            (defs.parent as? ScrollView)?.scrollTo(0, 0)
+        if (cachedPrimary != null && (!dualViEn || cachedEn != null)) {
+            defs.text = buildBody(cachedPrimary, cachedEn, isLoading = false, isError = false)
+            defsScrollView?.scrollTo(0, 0)
             return
         }
 
-        defs.text = buildBody(null, isLoading = true, isError = false)
-        (defs.parent as? ScrollView)?.scrollTo(0, 0)
+        defs.text = buildBody(cachedPrimary, cachedEn, isLoading = cachedPrimary == null, isError = false)
+        defsScrollView?.scrollTo(0, 0)
 
         val token = translateToken
         translateExecutor.execute {
-            val result = OnlineTranslator.translate(phrase, targetLang)
+            val primaryRes = if (cachedPrimary != null) Result.success(cachedPrimary)
+            else OnlineTranslator.translate(phrase, primaryTarget)
+            val enText = if (dualViEn) {
+                cachedEn ?: OnlineTranslator.translate(phrase, "en").getOrNull()
+            } else null
+
             handler.post {
                 if (token != translateToken || overlay == null) return@post
                 val tv = tvDefs ?: return@post
-                result.fold(
+                primaryRes.fold(
                     onSuccess = { translated ->
-                        tv.text = buildBody(translated, isLoading = false, isError = false)
+                        tv.text = buildBody(translated, enText, isLoading = false, isError = false)
                     },
                     onFailure = {
-                        tv.text = buildBody(null, isLoading = false, isError = true)
+                        tv.text = buildBody(null, enText, isLoading = false, isError = true)
                     }
                 )
+                panelView?.post { dockPanelAwayFrom(lastHighlightRects) }
             }
         }
     }
@@ -1082,6 +1180,16 @@ class ReaderService : AccessibilityService() {
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    /** ScrollView whose maximum height can be tightened dynamically so the
+     *  panel never covers the highlighted text on screen. */
+    private class BoundedScrollView(service: ReaderService) : ScrollView(service) {
+        var maxHeightPx: Int = Int.MAX_VALUE
+        override fun onMeasure(w: Int, h: Int) {
+            val cap = MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            super.onMeasure(w, cap)
+        }
+    }
 
     /** Draws the highlight boxes for the currently selected word. */
     private class HighlightView(service: ReaderService) : View(service) {
