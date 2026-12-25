@@ -27,12 +27,12 @@
     <string name="pref_lang_both">EN + DE</string>
     <string name="status_dict_loading">Loading dictionary…</string>
 
-    <string name="howto">How to use:\n\n1. Enable the DianDu service in Accessibility Settings.\n2. A floating 讀 button appears over your apps. Drag it anywhere.\n3. Tap the button to enter reading mode — it becomes a draggable ✕ (tap it to exit).\n4. Tap any Chinese character on screen to see Pinyin, Hán-Việt, and Vietnamese/English definitions.\n5. Tap 🔊 to hear Mandarin pronunciation, or 句 to translate the full sentence/phrase online.\n6. Use ◀ ▶ to step through characters, ⊖ ⊕ to shrink/grow the selection (long phrases auto-translate!), ✕ to leave reading mode. Tap the large word in the panel to copy it.\n\nIf the screen changes underneath (new messages, animations), DianDu re-scans automatically — this can be turned off below.</string>
+    <string name="howto">How to use:\n\n1. Enable the DianDu service in Accessibility Settings.\n2. A floating 讀 button appears over your apps. Drag it anywhere.\n3. Tap the button to enter reading mode — it becomes a draggable ✕ (tap it to exit).\n4. Tap any Chinese character to translate 1 word, OR touch and drag across characters to highlight and translate a whole phrase!\n5. Tap 🔊 to hear Mandarin pronunciation, or Cả câu to translate the full sentence online.\n6. Use ◀ ▶ to step through characters, ⊖ ⊕ to fine-tune the selection, ✕ to leave reading mode. Tap the large word in the panel to copy it.\n\nIf the screen changes underneath (new messages, animations), DianDu re-scans automatically — this can be turned off below.</string>
 
     <string name="attribution">Dictionary data: CVDICT (github.com/ph0ngp/CVDICT), CC BY-SA 4.0; Han-Viet wordlist (github.com/ph0ngp/hanviet-pinyin-wordlist); CC-CEDICT (cc-cedict.org), CC BY-SA 4.0; HanDeDict (handedict.zydeo.net), CC BY-SA 3.0.\nOffline dictionary lookups run on-device; phrase/sentence translation uses Google Translate online.</string>
 
     <string name="toast_no_text">No readable Chinese text found on this screen</string>
-    <string name="hint_tap">Tap any Chinese character</string>
+    <string name="hint_tap">Tap a word, or drag across a phrase</string>
     <string name="toast_copied">Copied %1$s</string>
     <string name="hint_headword_copies">Tap this to copy the selected characters</string>
     <string name="no_entry">No dictionary entry</string>

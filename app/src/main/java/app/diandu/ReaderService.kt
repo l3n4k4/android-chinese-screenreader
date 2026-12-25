@@ -23,6 +23,7 @@ import android.text.style.RelativeSizeSpan
 import android.text.style.StyleSpan
 import android.util.Log
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -368,13 +369,73 @@ class ReaderService : AccessibilityService() {
     private fun buildOverlay() {
         val root = object : FrameLayout(this) {
             var downX = 0f; var downY = 0f
+            var dragAnchor: CharRef? = null
+            var dragEndIndex: Int = -1
+            var dragging = false
+
             override fun onTouchEvent(ev: MotionEvent): Boolean {
+                val dragSlop = dp(12).toFloat()
                 when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> { downX = ev.rawX; downY = ev.rawY }
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = ev.rawX; downY = ev.rawY
+                        dragging = false
+                        dragAnchor = snapshot?.hitTest(downX, downY, dp(20).toFloat())
+                        dragEndIndex = dragAnchor?.index ?: -1
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val snap = snapshot ?: return true
+                        val dist = maxOf(Math.abs(ev.rawX - downX), Math.abs(ev.rawY - downY))
+                        if (!dragging && dist >= dragSlop) {
+                            if (dragAnchor == null) {
+                                dragAnchor = snap.hitTest(ev.rawX, ev.rawY, dp(24).toFloat())
+                                dragEndIndex = dragAnchor?.index ?: -1
+                            }
+                            if (dragAnchor != null) {
+                                dragging = true
+                                // Hide the floating ✕ while highlighting so it doesn't distract.
+                                setButtonVisible(false)
+                            }
+                        }
+                        val anchor = dragAnchor ?: return true
+                        if (dragging) {
+                            val idx = snap.nearestCharInRun(anchor.run, ev.rawX, ev.rawY, dp(72).toFloat())
+                            if (idx != null && idx != dragEndIndex) {
+                                dragEndIndex = idx
+                                val run = snap.runs[anchor.run]
+                                val lo = minOf(anchor.index, idx)
+                                val hi = maxOf(anchor.index, idx)
+                                highlightView?.rects = mergeLineRects(
+                                    (lo..hi).mapNotNull { run.rects.getOrNull(it) }
+                                )
+                                performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            }
+                        }
+                    }
                     MotionEvent.ACTION_UP -> {
-                        if (Math.abs(ev.rawX - downX) < dp(10) && Math.abs(ev.rawY - downY) < dp(10)) {
+                        val anchor = dragAnchor
+                        val wasDragging = dragging
+                        val endIdx = dragEndIndex
+                        dragging = false
+                        dragAnchor = null
+                        dragEndIndex = -1
+
+                        if (wasDragging && anchor != null && endIdx >= 0) {
+                            val lo = minOf(anchor.index, endIdx)
+                            val hi = maxOf(anchor.index, endIdx)
+                            if (lo == hi) {
+                                select(anchor)
+                            } else {
+                                selectRange(anchor.run, lo, hi)
+                            }
+                        } else if (Math.abs(ev.rawX - downX) < dragSlop && Math.abs(ev.rawY - downY) < dragSlop) {
                             onScreenTapped(ev.rawX, ev.rawY)
                         }
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        dragging = false
+                        dragAnchor = null
+                        dragEndIndex = -1
+                        restoreHighlight()
                     }
                 }
                 return true
@@ -605,6 +666,40 @@ class ReaderService : AccessibilityService() {
         val run = snap.runs[ref.run]
         val match = d.matchAt(run.text, ref.index, startsHere) ?: return
         applyMatch(run, match)
+    }
+
+    /** Selects an explicit dragged span [startInclusive]..[endInclusive] in [runIndex]. */
+    private fun selectRange(runIndex: Int, startInclusive: Int, endInclusive: Int) {
+        val snap = snapshot ?: return
+        val d = currentDict() ?: return
+        val run = snap.runs.getOrNull(runIndex) ?: return
+        val lo = startInclusive.coerceIn(0, run.text.lastIndex)
+        val hi = endInclusive.coerceIn(lo, run.text.lastIndex)
+        val phrase = run.text.substring(lo, hi + 1)
+        if (!Dictionary.hasChinese(phrase)) {
+            restoreHighlight()
+            return
+        }
+        sentenceMode = false
+        selection = CharRef(runIndex, lo)
+        val entries = d.lookup(phrase)
+        applyMatch(run, WordMatch(phrase, lo, phrase.length, entries))
+    }
+
+    private fun restoreHighlight() {
+        val snap = snapshot
+        val sel = selection
+        val match = currentMatch
+        if (snap != null && sel != null && match != null) {
+            val run = snap.runs.getOrNull(sel.run)
+            if (run != null) {
+                highlightView?.rects = mergeLineRects(
+                    (match.start until match.start + match.length).mapNotNull { run.rects.getOrNull(it) }
+                )
+                return
+            }
+        }
+        highlightView?.rects = emptyList()
     }
 
     /** Grow (⊕) or shrink (⊖) the selection by one character at its right

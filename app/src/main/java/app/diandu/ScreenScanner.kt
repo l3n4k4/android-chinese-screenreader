@@ -42,6 +42,29 @@ class ScreenSnapshot(val runs: List<TextRun>) {
         }
         return best
     }
+
+    /**
+     * Finds the character index within [runIndex] closest to ([x], [y]),
+     * including punctuation/spaces so dragging across a phrase feels smooth.
+     */
+    fun nearestCharInRun(runIndex: Int, x: Float, y: Float, maxDistPx: Float): Int? {
+        val run = runs.getOrNull(runIndex) ?: return null
+        var bestIdx: Int? = null
+        var bestDistSq = maxDistPx * maxDistPx
+        for (i in run.rects.indices) {
+            val rect = run.rects[i] ?: continue
+            if (rect.contains(x, y)) return i
+            val dx = maxOf(rect.left - x, 0f, x - rect.right)
+            val dy = maxOf(rect.top - y, 0f, y - rect.bottom)
+            // Weight vertical distance slightly more so horizontal swipes stay on the right line.
+            val distSq = dx * dx + (dy * 1.5f) * (dy * 1.5f)
+            if (distSq < bestDistSq) {
+                bestDistSq = distSq
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
 }
 
 object ScreenScanner {
