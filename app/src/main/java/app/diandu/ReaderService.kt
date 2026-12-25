@@ -14,6 +14,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.SpannableStringBuilder
@@ -24,6 +25,7 @@ import android.text.style.StyleSpan
 import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
@@ -32,6 +34,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import java.util.concurrent.Executors
 
 class ReaderService : AccessibilityService() {
@@ -376,6 +380,44 @@ class ReaderService : AccessibilityService() {
             var dragAnchor: CharRef? = null
             var dragEndIndex: Int = -1
             var dragging = false
+            private var backCallback: OnBackInvokedCallback? = null
+
+            init {
+                isFocusable = true
+                isFocusableInTouchMode = true
+            }
+
+            override fun onAttachedToWindow() {
+                super.onAttachedToWindow()
+                requestFocus()
+                if (Build.VERSION.SDK_INT >= 33) {
+                    val cb = OnBackInvokedCallback { exitReadingMode() }
+                    backCallback = cb
+                    findOnBackInvokedDispatcher()?.registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_DEFAULT, cb
+                    )
+                }
+            }
+
+            override fun onDetachedFromWindow() {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    backCallback?.let { cb ->
+                        findOnBackInvokedDispatcher()?.unregisterOnBackInvokedCallback(cb)
+                    }
+                    backCallback = null
+                }
+                super.onDetachedFromWindow()
+            }
+
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (event.action == KeyEvent.ACTION_UP && !event.isCanceled) {
+                        exitReadingMode()
+                    }
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
 
             override fun onTouchEvent(ev: MotionEvent): Boolean {
                 val dragSlop = dp(12).toFloat()
@@ -589,8 +631,7 @@ class ReaderService : AccessibilityService() {
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
         runCatching { wm.addView(root, params) }.onSuccess {
